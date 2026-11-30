@@ -89,6 +89,15 @@ button.small{padding:5px 10px;font-size:12px;border-radius:7px}
 code{font-family:var(--mono);background:#0a1220;border:1px solid #1b2944;border-radius:5px;
      padding:1px 6px;font-size:12px}
 .note{color:var(--muted);font-size:12px;margin:8px 0 0}
+.checkline{display:flex;gap:9px;align-items:flex-start;margin-top:14px;cursor:pointer;
+           color:var(--text)}
+.checkline .cb{width:auto;margin-top:2px;accent-color:var(--accent)}
+.checkline em{display:block;font-style:normal;color:var(--muted);font-size:11.5px;margin-top:2px}
+.badge{display:inline-block;border-radius:6px;padding:1px 7px;font-size:11px;
+       border:1px solid var(--line);background:#16223a;color:#9db3d6;margin-left:6px}
+.badge.yield{color:#ffd28c;border-color:#5a4322;background:#2a2113}
+.badge.urgent{color:#ffb3bd;border-color:#5a2a34;background:#2a141a}
+.badge.done{color:#8fe3b4;border-color:#1f4a33;background:#12241b}
 .banner{border:1px solid #5a3a1c;background:#241a10;color:#ffd28c;border-radius:11px;
         padding:10px 14px;margin-top:16px;font-size:13px;display:none}
 </style>
@@ -131,10 +140,17 @@ code{font-family:var(--mono);background:#0a1220;border:1px solid #1b2944;border-
           <button class="ghost small" data-ttl="900">15m</button>
           <button class="ghost small" data-ttl="3600">1h</button>
         </div>
+        <label class="checkline" for="allowYield">
+          <input id="allowYield" type="checkbox" class="cb">
+          <span>允许让位 <em>端口用尽且有加急申请时，本预览可被回收，按最早到期优先</em></span>
+        </label>
         <div class="row" style="margin-top:16px">
           <button id="createBtn">启动预览</button>
+          <button id="urgentBtn" class="ghost" title="端口用完时回收一个允许让位的预览">加急启动</button>
         </div>
-        <p class="note">端口只会在旧实例确认退出且空闲后重新分配。</p>
+        <p class="note">端口只会在旧实例确认退出且空闲后重新分配。加急启动：有空闲端口则照常创建；
+          端口用完时只回收「允许让位、运行中、未到期且未让过位」中最早到期的一项，
+          确认退出且端口空闲后该端口只交给本笔申请。</p>
       </div>
 
       <div class="card" style="margin-top:18px">
@@ -193,11 +209,11 @@ async function api(path, opts={}){
 
 function stateName(s){
   return {starting:'启动中', running:'运行中', stopping:'回收中', terminating:'收尾中',
-          exited:'已退出'}[s] || s;
+          waiting:'等待让位端口', exited:'已退出'}[s] || s;
 }
 function stateDot(s){
   return {starting:'warn', running:'ok', stopping:'warn', terminating:'warn',
-          exited:'bad'}[s] || '';
+          waiting:'warn', exited:'bad'}[s] || '';
 }
 function esc(s){
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',
@@ -254,7 +270,15 @@ function renderPreviews(st){
     const exitedCls = p.state === 'exited' ? ' exited' : '';
     const urlHtml = p.url
       ? `<a class="url" href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.url)}</a>`
-      : `<span class="url" style="color:#6f819e">（地址已释放端口 ${p.port}）</span>`;
+      : (p.state === 'waiting'
+        ? `<span class="url" style="color:#f0a63a">等待端口 ${p.granted_port ?? p.port} 交接…</span>`
+        : `<span class="url" style="color:#6f819e">（地址已释放端口 ${p.port}）</span>`);
+    let badges = '';
+    if(p.urgent) badges += `<span class="badge urgent">加急</span>`;
+    if(p.allow_yield && p.yielded_for == null)
+      badges += `<span class="badge yield" title="端口用尽且有加急申请时可被回收">允许让位</span>`;
+    if(p.yielded_for != null)
+      badges += `<span class="badge done">已让位给 #${p.yielded_for}</span>`;
     let detail = '';
     if(p.detail) detail = `<div class="detail${p.state==='exited'?' bad':''}">${esc(p.detail)}</div>`;
     const liveCtl = p.state !== 'exited';
@@ -273,7 +297,7 @@ function renderPreviews(st){
     return `<div class="preview${exitedCls}">
       <div class="top">
         <div>
-          <div class="id">#${p.id} · ${esc(p.label || '未命名分支')}</div>
+          <div class="id">#${p.id} · ${esc(p.label || '未命名分支')}${badges}</div>
           <div style="margin-top:4px">${urlHtml}</div>
         </div>
         <span class="pill"><span class="dot ${stateDot(p.state)}"></span>
@@ -287,13 +311,13 @@ function renderPreviews(st){
         <span>监听 <b>${p.listening ? (p.listener_pid ? 'pid '+p.listener_pid : '未知进程') : '空闲'}</b></span>
         <span>端口预留 <b>${p.claimed ? '是' : '否'}</b></span>
       </div>
-      <div class="bar${warn}"><i style="width:${p.state==='exited'?0:pct}%"></i></div>
+      <div class="bar${warn}"><i style="width:${p.state==='exited'||p.state==='waiting'?0:pct}%"></i></div>
       ${detail}
       <div class="actions">
         <button class="ghost small" data-act="open" data-id="${p.id}"
           ${p.url ? '' : 'disabled'}>打开预览</button>
         <button class="danger small" data-act="stop" data-id="${p.id}"
-          ${liveCtl ? '' : 'disabled'}>回收</button>
+          ${liveCtl ? '' : 'disabled'}>${p.state === 'waiting' ? '取消申请' : '回收'}</button>
         ${demo}
       </div>
     </div>`;
@@ -304,7 +328,9 @@ function renderEvents(events){
   const box = $('#events');
   const cls = k => k.includes('fail') || k.includes('taken') ? 'bad'
       : (k.includes('reclaim') || k.includes('created') || k.includes('manager')
-         ? 'ok' : (k.includes('held') || k.includes('stop') || k.includes('adopt') ? 'warn' : ''));
+         || k.includes('granted') || k.includes('yielded')
+         ? 'ok' : (k.includes('held') || k.includes('stop') || k.includes('adopt')
+                   || k.includes('yield') ? 'warn' : ''));
   if(!events.length){ box.innerHTML = '<div class="empty">暂无事件</div>'; return; }
   box.innerHTML = events.map(e => `<div class="event">
     <div class="t">${esc(e.time)}</div>
@@ -385,20 +411,27 @@ document.addEventListener('click', async (ev) => {
   }
 });
 
-$('#createBtn').addEventListener('click', async () => {
-  const btn = $('#createBtn');
-  btn.disabled = true; btn.textContent = '启动中…';
+async function submitCreate(urgent){
+  const btn = urgent ? $('#urgentBtn') : $('#createBtn');
+  const original = btn.textContent;
+  btn.disabled = true; btn.textContent = urgent ? '加急处理中…' : '启动中…';
   try {
     const ttl = Number($('#ttl').value || 900);
     const data = await api('/api/previews', {method:'POST',
-      body: JSON.stringify({label: $('#label').value, ttl})});
+      body: JSON.stringify({label: $('#label').value, ttl,
+        allow_yield: $('#allowYield').checked, urgent})});
     const p = data.preview;
-    if(p.state === 'running') toast(`预览 #${p.id} 已启动：${p.url}`);
-    else toast(`预览 #${p.id} 启动失败：${p.detail || p.reason}`, true);
+    if(p.state === 'running')
+      toast(urgent ? `加急预览 #${p.id} 已启动：${p.url}` : `预览 #${p.id} 已启动：${p.url}`);
+    else
+      toast(`预览 #${p.id} 启动失败：${p.detail || p.reason}`, true);
     refresh();
   } catch(e) { toast(e.message, true); }
-  btn.disabled = false; btn.textContent = '启动预览';
-});
+  btn.disabled = false; btn.textContent = original;
+}
+
+$('#createBtn').addEventListener('click', () => submitCreate(false));
+$('#urgentBtn').addEventListener('click', () => submitCreate(true));
 
 refresh();
 setInterval(refresh, 1000);

@@ -342,6 +342,310 @@ def test_start_failure_recycled():
 
 
 # ---------------------------------------------------------------------------
+# Expedited ("urgent") requests and previews that allow yielding
+# ---------------------------------------------------------------------------
+
+def test_expedite_with_free_port_creates_normally():
+    """An urgent request while ports are free is a plain create."""
+    p = harness.Platform()
+    try:
+        p.start()
+        pv = p.create(ttl=120, label="urgent-no-pressure", urgent=True)
+        assert pv["state"] == "running" and pv["urgent"] is True, pv
+        assert p.preview(pv["id"])["yielded_for"] is None
+        status, body = harness.http("GET", pv["url"] + "healthz")
+        assert status == 200, body
+        return f"urgent preview #{pv['id']} created normally on port {pv['port']}"
+    finally:
+        p.shutdown()
+
+
+def test_expedite_reclaims_earliest_expiring_yieldable():
+    """Ports exhausted: urgent takes over the earliest-expiring yieldable."""
+    lo, hi = harness.free_port_range(3)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        # One non-yieldable preview, two yieldable ones with different TTLs.
+        locked = p.create(ttl=120, label="locked", allow_yield=False)
+        later = p.create(ttl=120, label="yield-later", allow_yield=True)
+        sooner = p.create(ttl=30, label="yield-sooner", allow_yield=True)
+        assert later["port"] != sooner["port"]
+        assert len(p.state()["previews"]) == 3
+
+        urgent = p.create(ttl=90, label="hotfix", urgent=True)
+        assert urgent["state"] == "running", urgent
+        assert urgent["urgent"] is True
+        # The earliest-expiring yieldable preview gave its port away; the
+        # non-yieldable one and the later-expiring one are untouched.
+        assert urgent["port"] == sooner["port"], (urgent, sooner)
+        victim = p.preview(sooner["id"])
+        assert victim["state"] == "exited", victim
+        assert victim["reason"] == "yield-expedite", victim
+        assert victim["yielded_for"] == urgent["id"], victim
+        assert p.preview(locked["id"])["state"] == "running"
+        assert p.preview(later["id"])["state"] == "running"
+        # The new owner actually serves on the inherited port.
+        status, body = harness.http("GET", urgent["url"] + "healthz")
+        assert status == 200 and body["pid"] == urgent["pid"], body
+        assert harness.wait_free  # module sanity
+        kinds = [e["kind"] for e in p.events()]
+        assert "yield-request" in kinds and "yielded" in kinds \
+            and "yield-granted" in kinds, kinds
+        return (f"victim #{sooner['id']} (earliest expiry) yielded port "
+                f"{urgent['port']} to urgent #{urgent['id']}")
+    finally:
+        p.shutdown()
+
+
+def test_expedite_without_candidate_fails():
+    """No eligible preview: the urgent request gets a 409 and reclaims nothing."""
+    lo, hi = harness.free_port_range(1)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        only = p.create(ttl=120, label="not-yieldable", allow_yield=False)
+        status, body = p.create_expect_failure(
+            ttl=60, label="hotfix", urgent=True)
+        assert status == 409, (status, body)
+        assert "让位" in body["error"], body
+        # Nothing was reclaimed: the single preview is still serving.
+        untouched = p.preview(only["id"])
+        assert untouched["state"] == "running", untouched
+        status, _ = harness.http("GET", only["url"] + "healthz")
+        assert status == 200
+        return "urgent with no eligible candidate returns 409, reclaims nothing"
+    finally:
+        p.shutdown()
+
+
+def test_expedite_ignores_expired_and_already_yielding_previews():
+    """Expired or already-yielding previews are not valid victims."""
+    lo, hi = harness.free_port_range(2)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        dying = p.create(ttl=5, label="already-dying", allow_yield=True)
+        keep = p.create(ttl=120, label="still-valid", allow_yield=True)
+        p.preview_until(dying["id"], lambda x: x["state"] == "exited",
+                        timeout=30, what="expiry")
+        # One port free again now: urgent must use the free port normally,
+        # never touching the still-running yieldable preview.
+        urgent = p.create(ttl=60, label="hotfix", urgent=True)
+        assert urgent["state"] == "running", urgent
+        assert urgent["port"] == dying["port"], urgent
+        assert p.preview(keep["id"])["state"] == "running"
+        # Range full again: the next urgent request reclaims the only running
+        # yieldable preview.  That urgent preview itself opts into yielding,
+        # so one more handoff is possible; the last urgent preview does not
+        # opt in, after which no candidate remains and the next request 409s.
+        second = p.create(ttl=60, label="hotfix-2", urgent=True,
+                          allow_yield=True)
+        assert second["port"] == keep["port"]
+        assert p.preview(keep["id"])["yielded_for"] == second["id"]
+        third = p.create(ttl=60, label="hotfix-3", urgent=True,
+                         allow_yield=False)
+        assert third["port"] == second["port"]
+        assert p.preview(second["id"])["state"] == "exited"
+        # The non-yieldable urgent preview now owns the only port: no victim.
+        status, body = p.create_expect_failure(
+            ttl=60, label="hotfix-4", urgent=True, allow_yield=False)
+        assert status == 409, (status, body)
+        # The exited victims never become candidates a second time.
+        assert p.preview(dying["id"])["yielded_for"] is None
+        return "expired preview skipped; two handoffs then 409 once no candidate"
+    finally:
+        p.shutdown()
+
+
+def test_yielded_preview_cannot_yield_again():
+    """A preview yields at most once; one urgent request reclaims at most one."""
+    lo, hi = harness.free_port_range(1)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        first = p.create(ttl=120, label="generous", allow_yield=True)
+        port = first["port"]
+
+        urgent1 = p.create(ttl=120, label="hotfix-1", urgent=True,
+                           allow_yield=True)
+        assert urgent1["state"] == "running"
+        assert urgent1["port"] == port
+        victim = p.preview(first["id"])
+        assert victim["yielded_for"] == urgent1["id"]
+        # Exactly one reclamation happened for that one urgent request.
+        yield_events = [e for e in p.events() if e["kind"] == "yield-request"]
+        assert len(yield_events) == 1, yield_events
+
+        # Range full again; the new urgent preview itself opted into yielding,
+        # so a second urgent request may reclaim *it* -- but never the already
+        # exited first preview again.
+        urgent2 = p.create(ttl=120, label="hotfix-2", urgent=True)
+        assert urgent2["state"] == "running"
+        assert urgent2["port"] == port
+        assert p.preview(urgent1["id"])["state"] == "exited"
+        assert p.preview(urgent1["id"])["reason"] == "yield-expedite"
+        # The original victim row is still a single, terminal yielded record.
+        again = p.preview(first["id"])
+        assert again["state"] == "exited" and again["yielded_for"] == urgent1["id"]
+        return f"port {port} handed over twice via two distinct victims"
+    finally:
+        p.shutdown()
+
+
+def test_concurrent_expedites_get_distinct_victims():
+    """Two urgent requests arriving together pick two different previews."""
+    lo, hi = harness.free_port_range(2)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        a = p.create(ttl=120, label="yield-a", allow_yield=True)
+        b = p.create(ttl=120, label="yield-b", allow_yield=True)
+        victim_ports = {a["port"], b["port"]}
+
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(p.create, 90, f"hotfix-{i}", None, True, 70)
+                    for i in range(2)]
+            urgents = [f.result() for f in futs]
+        assert len({u["id"] for u in urgents}) == 2, urgents
+        assert all(u["state"] == "running" for u in urgents), urgents
+        got_ports = {u["port"] for u in urgents}
+        assert got_ports == victim_ports, (got_ports, victim_ports)
+        # Each victim was reclaimed exactly once, for a different urgent id.
+        victims = [p.preview(a["id"]), p.preview(b["id"])]
+        assert all(v["state"] == "exited" and v["reason"] == "yield-expedite"
+                   for v in victims), victims
+        assert {v["yielded_for"] for v in victims} == \
+            {u["id"] for u in urgents}
+        for u in urgents:
+            status, _ = harness.http("GET", u["url"] + "healthz")
+            assert status == 200
+        # No port is double-booked: each claim has a distinct live owner.
+        claims = p.state()["port_claims"]
+        assert claims == 2, p.state()
+        return "2 concurrent urgent requests reclaimed 2 distinct previews"
+    finally:
+        p.shutdown()
+
+
+def test_other_ports_allocated_while_expedite_waits():
+    """During the handoff wait, other free ports are allocated as usual."""
+    lo, hi = harness.free_port_range(3)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        # Occupy the whole range so the urgent request really has to wait.
+        victim = p.create(ttl=120, label="yield-me", allow_yield=True)
+        spare = p.create(ttl=120, label="spare-holder", allow_yield=False)
+        third = p.create(ttl=120, label="third-holder", allow_yield=False)
+        result = {}
+        import threading
+        t = threading.Thread(target=lambda: result.update(
+            p.create(90, "hotfix", urgent=True)))
+        t.start()
+        p.wait_until(
+            lambda: any(x["state"] == "waiting" for x in p.state()["previews"]),
+            timeout=20, what="urgent request waiting")
+        # Reclaim an unrelated preview: its port must go to a normal create,
+        # never to the urgent request (which is pinned to the victim's port).
+        p.stop(spare["id"])
+        p.preview_until(spare["id"], lambda x: x["state"] == "exited",
+                        what="spare reclaimed")
+        normal = p.create(ttl=120, label="meanwhile-elsewhere")
+        t.join(70)
+        urgent = result
+        assert urgent.get("state") == "running", urgent
+        assert urgent["port"] == victim["port"], urgent
+        assert normal["port"] == spare["port"], normal
+        assert normal["port"] != urgent["port"]
+        assert p.preview(victim["id"])["state"] == "exited"
+        assert p.preview(third["id"])["state"] == "running"
+        kinds = [e["kind"] for e in p.events()]
+        assert "yield-granted" in kinds
+        return (f"urgent inherited {urgent['port']}; normal create concurrently "
+                f"took free port {normal['port']}")
+    finally:
+        p.shutdown()
+
+
+def test_expedite_handoff_blocked_by_foreign_occupant():
+    """A foreign process grabs the yielded port: occupant kept, urgent fails."""
+    lo, hi = harness.free_port_range(1)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        victim = p.create(ttl=120, label="yield-steal", allow_yield=True)
+        port = victim["port"]
+
+        import threading
+        steal = {}
+        t = threading.Thread(target=lambda: steal.update(
+            harness.http("POST", p.base + "/api/demo/steal-port",
+                         {"port": port}, timeout=40)[1].get("foreign", {})))
+        t.start()
+        time.sleep(0.5)
+        status, body = p.create_expect_failure(
+            ttl=90, label="hotfix", urgent=True, timeout=70)
+        t.join(45)
+        assert steal.get("ok"), steal
+        assert status == 409, (status, body)
+        assert "外部进程" in body["error"], body
+
+        victim_view = p.preview(victim["id"])
+        assert victim_view["state"] == "exited", victim_view
+        assert victim_view["claimed"] is True, victim_view
+        # The foreign occupant is preserved, never signalled by the platform.
+        assert _http_ok(f"http://127.0.0.1:{port}/"), "foreign occupant lost"
+        # The failed urgent request is terminal and holds no claim of its own.
+        urgents = [x for x in p.state()["previews"]
+                   if x["urgent"] and x["id"] != victim["id"]]
+        assert len(urgents) == 1 and urgents[0]["state"] == "exited", urgents
+        assert urgents[0]["reason"] == "expedite-handoff-failed", urgents
+        kinds = [e["kind"] for e in p.events()]
+        assert "port-taken" in kinds and "yield-failed" in kinds, kinds
+
+        # Once the occupant leaves, the port returns to the pool and a normal
+        # create works again -- the platform itself never killed the occupant.
+        harness.http("POST", f"{p.base}/api/demo/release-port", {"port": port})
+        p.wait_until(lambda: not p.preview(victim["id"])["claimed"],
+                     timeout=30, what="held port freed after occupant left")
+        retry = p.create(ttl=60, label="after-occupant")
+        assert retry["state"] == "running" and retry["port"] == port, retry
+        return f"foreign pid {steal['pid']} kept; urgent failed; port reused after release"
+    finally:
+        p.shutdown()
+
+
+def test_expedite_survives_manager_restart():
+    """Manager restart mid-wait: the handoff still completes afterwards."""
+    lo, hi = harness.free_port_range(1)
+    p = harness.Platform(port_min=lo, port_max=hi)
+    try:
+        p.start()
+        victim = p.create(ttl=120, label="yield-restart", allow_yield=True)
+        port = victim["port"]
+        result = {}
+        import threading
+        t = threading.Thread(target=lambda: result.update(
+            p.create(90, "hotfix", urgent=True)))
+        t.start()
+        p.wait_until(
+            lambda: any(x["state"] == "waiting" for x in p.state()["previews"]),
+            what="urgent request waiting")
+        status, reply = p.restart_manager()
+        assert status == 200 and reply.get("ok"), reply
+        t.join(70)
+        urgent = result
+        assert urgent.get("state") == "running", urgent
+        assert urgent["port"] == port, urgent
+        assert p.preview(victim["id"])["state"] == "exited"
+        return f"handoff of port {port} completed after manager restart"
+    finally:
+        p.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
@@ -397,6 +701,22 @@ TESTS = [
     ("no reuse before old exit confirmed",
      test_no_port_reused_before_old_exit_confirmed),
     ("busy range produces 409", test_start_failure_recycled),
+    ("urgent request with free ports is normal create",
+     test_expedite_with_free_port_creates_normally),
+    ("urgent reclaims earliest-expiring yieldable",
+     test_expedite_reclaims_earliest_expiring_yieldable),
+    ("urgent without candidate fails 409",
+     test_expedite_without_candidate_fails),
+    ("expired / busy previews skipped as victims",
+     test_expedite_ignores_expired_and_already_yielding_previews),
+    ("a preview yields at most once", test_yielded_preview_cannot_yield_again),
+    ("concurrent urgent requests get distinct victims",
+     test_concurrent_expedites_get_distinct_victims),
+    ("other ports allocated while urgent waits",
+     test_other_ports_allocated_while_expedite_waits),
+    ("foreign occupant blocks handoff, urgent fails",
+     test_expedite_handoff_blocked_by_foreign_occupant),
+    ("handoff survives manager restart", test_expedite_survives_manager_restart),
 ]
 
 

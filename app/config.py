@@ -55,6 +55,16 @@ RUNNER_START_TIMEOUT_SECONDS = _int("PREVIEW_RUNNER_START_TIMEOUT", 10)
 # How many candidate ports the web process tries when a race loses a port.
 ALLOCATE_ATTEMPTS = _int("PREVIEW_ALLOCATE_ATTEMPTS", 8)
 
+# Expedited ("urgent") requests.  When every port is taken, an urgent request
+# may reclaim the earliest-expiring preview that opted into yielding.  The web
+# process blocks until the manager has proven the old instance gone and the
+# port free (or until this wait elapses); the manager considers the request
+# stale a bit later so a slow handoff is never cleaned up prematurely.
+EXPEDITE_WAIT_TIMEOUT_SECONDS = _int("PREVIEW_EXPEDITE_WAIT_TIMEOUT", 40)
+EXPEDITE_REQUEST_TTL_SECONDS = _int("PREVIEW_EXPEDITE_REQUEST_TTL", 60)
+# How often a blocked urgent request re-checks the database for its port.
+EXPEDITE_POLL_INTERVAL_SECONDS = _int("PREVIEW_EXPEDITE_POLL_INTERVAL", 1)
+
 HOST = os.environ.get("PREVIEW_BIND_HOST", "0.0.0.0").strip() or "0.0.0.0"
 PORT = _int("PREVIEW_WEB_PORT", 8080)
 

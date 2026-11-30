@@ -89,7 +89,11 @@ class AllocationError(RuntimeError):
     pass
 
 
-def reserve_port(store: Store):
+class ExpediteError(RuntimeError):
+    """An urgent request could not be satisfied (no candidate / handoff lost)."""
+
+
+def reserve_port(store: Store, allow_yield: bool = False, urgent: bool = False):
     """Reserve a port atomically.  Returns (port, preview_id); claim is written.
 
     A port is only handed out when:
@@ -116,10 +120,11 @@ def reserve_port(store: Store):
                     continue
                 cur = c.execute(
                     "INSERT INTO previews(port, label, ttl_seconds, created_at, "
-                    "expires_at, state, reason, updated_at) "
-                    "VALUES(?, '', ?, ?, ?, 'starting', '', ?)",
+                    "expires_at, state, reason, allow_yield, urgent, updated_at) "
+                    "VALUES(?, '', ?, ?, ?, 'starting', '', ?, ?, ?)",
                     (port, config.DEFAULT_TTL_SECONDS, now(),
-                     now() + config.DEFAULT_TTL_SECONDS, now()),
+                     now() + config.DEFAULT_TTL_SECONDS,
+                     1 if allow_yield else 0, 1 if urgent else 0, now()),
                 )
                 preview_id = cur.lastrowid
                 c.execute(
@@ -132,15 +137,87 @@ def reserve_port(store: Store):
     raise AllocationError("端口范围内没有空闲端口可用")
 
 
+def pick_yield_victim(store: Store, allow_yield: bool = False):
+    """Atomically pick the preview that must give way for an urgent request.
+
+    The candidate must opt into yielding, still be ``running``, not yet
+    expired, and never have yielded before.  Of those, the one with the
+    earliest ``expires_at`` wins (smallest id breaks ties).  The victim is put
+    into ``stopping`` and marked with ``yielded_for`` inside the same
+    ``BEGIN IMMEDIATE`` transaction, so two concurrent urgent requests can
+    never pick the same preview -- and one preview can yield at most once.
+    Returns (victim_row, urgent_id, port) or None when nothing is eligible.
+    """
+    with store.write() as c:
+        victim = c.execute(
+            "SELECT * FROM previews WHERE allow_yield = 1 AND state = 'running' "
+            "AND expires_at > ? AND yielded_for IS NULL "
+            "ORDER BY expires_at ASC, id ASC LIMIT 1",
+            (now(),),
+        ).fetchone()
+        if victim is None:
+            return None
+        # The new request's own allow_yield choice is preserved (not the
+        # victim's): an urgent preview only remains a future victim if its
+        # own form ticked the box.
+        urgent = c.execute(
+            "INSERT INTO previews(port, label, ttl_seconds, created_at, "
+            "expires_at, state, reason, detail, allow_yield, urgent, "
+            "waiting_since, granted_port, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, 'waiting', 'expedite', ?, ?, 1, ?, ?, ?)",
+            (victim["port"], victim["label"], victim["ttl_seconds"], now(),
+             victim["expires_at"],
+             "waiting for a preview to yield its port",
+             1 if allow_yield else 0, now(), victim["port"], now()),
+        ).lastrowid
+        c.execute(
+            "UPDATE previews SET state = 'stopping', reason = 'yield-expedite', "
+            "detail = ?, stopping_at = ?, sigterm_at = NULL, sigkill_at = NULL, "
+            "verify_at = NULL, reap_owner = NULL, reap_lease_until = NULL, "
+            "yielded_for = ?, updated_at = ? WHERE id = ? AND state = 'running'",
+            (f"yielding its port to expedited request #{urgent}",
+             now(), urgent, now(), victim["id"]),
+        )
+        return victim, urgent, victim["port"]
+
+
 # ---------------------------------------------------------------------------
 # Preview operations used by the HTTP layer
 # ---------------------------------------------------------------------------
 
-def create_preview(store: Store, label: str, ttl: int):
+def create_preview(store: Store, label: str, ttl: int,
+                   allow_yield: bool = False, urgent: bool = False):
     label = (label or "").strip()[:80]
     ttl = max(config.MIN_TTL_SECONDS, min(ttl or config.DEFAULT_TTL_SECONDS,
                                           config.MAX_TTL_SECONDS))
-    port, preview_id = reserve_port(store)
+    try:
+        port, preview_id = reserve_port(
+            store, allow_yield=allow_yield, urgent=urgent)
+    except AllocationError:
+        if not urgent:
+            raise
+        # Every port is taken: an urgent request may ask one eligible preview
+        # to give way.  With no candidate the request fails outright.
+        picked = pick_yield_victim(store, allow_yield=allow_yield)
+        if picked is None:
+            raise ExpediteError(
+                "端口已用完，且没有「允许让位」、仍在运行且未到期的预览可回收")
+        victim, urgent_id, port = picked
+        with store.write() as c:
+            c.execute(
+                "UPDATE previews SET label = ?, ttl_seconds = ? WHERE id = ?",
+                (label, ttl, urgent_id))
+            _event(c, "yield-request", urgent_id,
+                   f"加急申请 #{urgent_id}：端口已满，请求预览 "
+                   f"#{victim['id']}（端口 {port}，到期 {fmt_ts(victim['expires_at'])}）"
+                   f"让位；确认其退出且端口空闲后该端口只分配给本申请")
+        return _wait_for_expedited_port(store, urgent_id, port, label, ttl)
+    return _spawn_preview(store, preview_id, port, label, ttl)
+
+
+def _spawn_preview(store: Store, preview_id: int, port: int,
+                   label: str, ttl: int):
+    """Spawn the preview process behind an existing ``starting`` row."""
     token = os.urandom(6).hex()
     anchor = now()
     expires_at = anchor + ttl
@@ -210,6 +287,43 @@ def create_preview(store: Store, label: str, ttl: int):
     return store.preview(preview_id)
 
 
+def _wait_for_expedited_port(store: Store, urgent_id: int, port: int,
+                             label: str, ttl: int):
+    """Block until the manager hands the yielded port to this request.
+
+    While waiting, the port's claim still points at the victim, so ordinary
+    allocations keep serving other free ports and can never take this one.
+    The handoff itself moves the same claim row onto this request in one
+    transaction, proving the old instance exited and the port was free first.
+    """
+    deadline = time.monotonic() + config.EXPEDITE_WAIT_TIMEOUT_SECONDS
+    last_detail = ""
+    while time.monotonic() < deadline:
+        row = store.preview(urgent_id)
+        if row is None:
+            raise ExpediteError("加急申请在等待期间丢失")
+        if row["state"] == "starting":
+            return _spawn_preview(store, urgent_id, port, label, ttl)
+        if row["state"] == "exited":
+            raise ExpediteError(
+                f"加急启动失败：{row['detail'] or row['reason'] or '端口交接失败'}")
+        last_detail = row["detail"] or last_detail
+        time.sleep(config.EXPEDITE_POLL_INTERVAL_SECONDS)
+    with store.write() as c:
+        fresh = c.execute(
+            "SELECT * FROM previews WHERE id = ?", (urgent_id,)).fetchone()
+        if fresh is not None and fresh["state"] == "waiting":
+            c.execute(
+                "UPDATE previews SET state = 'exited', reason = 'expedite-timeout', "
+                "detail = ?, reclaimed_at = ?, updated_at = ? WHERE id = ?",
+                ("等待让位端口超时", now(), now(), urgent_id))
+            _event(c, "yield-failed", urgent_id,
+                   f"加急申请 #{urgent_id} 等待端口 {port} 超时，已结束申请"
+                   f"（让位预览的回收仍正常完成）")
+    raise ExpediteError(
+        f"加急启动超时：{last_detail or '等待让位预览释放端口超时'}")
+
+
 def _abort_start(store: Store, preview_id: int, error: str):
     with store.write() as c:
         c.execute(
@@ -232,6 +346,18 @@ def request_stop(store: Store, preview_id: int):
             return row, None
         if row["state"] in ("stopping", "terminating"):
             return row, None
+        if row["state"] == "waiting":
+            # A not-yet-started expedited request owns no process or claim:
+            # cancel it directly.  The yielding preview keeps being reclaimed.
+            c.execute(
+                "UPDATE previews SET state = 'exited', reason = 'expedite-cancelled', "
+                "detail = 'urgent request cancelled while waiting for a port', "
+                "reclaimed_at = ?, updated_at = ? WHERE id = ? AND state = 'waiting'",
+                (now(), now(), preview_id))
+            _event(c, "yield-failed", preview_id,
+                   f"加急申请 #{preview_id} 在等待端口期间被取消")
+            return c.execute("SELECT * FROM previews WHERE id = ?",
+                             (preview_id,)).fetchone(), None
         c.execute(
             "UPDATE previews SET state = 'stopping', reason = 'manual', detail = ?, "
             "stopping_at = ?, sigterm_at = NULL, sigkill_at = NULL, verify_at = NULL, "
@@ -310,6 +436,11 @@ def preview_view(store: Store, row, listeners=None):
         "created_text": fmt_ts(row["created_at"]),
         "ttl": row["ttl_seconds"],
         "reclaimed_at": row["reclaimed_at"],
+        "allow_yield": bool(row["allow_yield"]),
+        "urgent": bool(row["urgent"]),
+        "yielded_for": row["yielded_for"],
+        "waiting_since": row["waiting_since"],
+        "granted_port": row["granted_port"],
     }
 
 
@@ -417,9 +548,15 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 ttl = config.DEFAULT_TTL_SECONDS
             label = body.get("label") or ""
+            allow_yield = bool(body.get("allow_yield"))
+            urgent = bool(body.get("urgent"))
             try:
-                row = create_preview(self.store, label, ttl)
+                row = create_preview(self.store, label, ttl,
+                                     allow_yield=allow_yield, urgent=urgent)
             except AllocationError as exc:
+                self._json({"error": str(exc)}, 409)
+                return
+            except ExpediteError as exc:
                 self._json({"error": str(exc)}, 409)
                 return
             except RunnerError as exc:

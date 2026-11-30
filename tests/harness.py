@@ -145,12 +145,22 @@ class Platform:
                 return p
         return None
 
-    def create(self, ttl=60, label="test"):
-        status, body = http("POST", self.base + "/api/previews",
-                            {"ttl": ttl, "label": label}, timeout=30)
+    def create(self, ttl=60, label="test", allow_yield=False, urgent=False,
+               timeout=60):
+        body = {"ttl": ttl, "label": label, "allow_yield": allow_yield,
+                "urgent": urgent}
+        status, resp = http("POST", self.base + "/api/previews", body,
+                            timeout=timeout)
         if status != 201:
-            raise AssertionError(f"create failed {status}: {body}")
-        return body["preview"]
+            raise AssertionError(f"create failed {status}: {resp}")
+        return resp["preview"]
+
+    def create_expect_failure(self, ttl=60, label="test", allow_yield=False,
+                              urgent=False, timeout=60):
+        """POST /api/previews and return (status, body) without asserting."""
+        body = {"ttl": ttl, "label": label, "allow_yield": allow_yield,
+                "urgent": urgent}
+        return http("POST", self.base + "/api/previews", body, timeout=timeout)
 
     def stop(self, preview_id):
         return http("POST", f"{self.base}/api/previews/{preview_id}/stop", {})

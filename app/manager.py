@@ -54,19 +54,22 @@ class Manager:
             "SELECT id, state, expires_at FROM previews WHERE state != 'exited'"
         ).fetchall()
         live = [r for r in rows if r["state"] in ("starting", "running")]
-        pending = [r for r in rows if r["state"] in ("stopping", "terminating")]
+        pending = [r for r in rows
+                   if r["state"] in ("stopping", "terminating")]
+        waiting = [r for r in rows if r["state"] == "waiting"]
         valid = [r for r in live if r["expires_at"] > now()]
         expired = [r for r in live if r["expires_at"] <= now()]
         self._event(
             "manager-started",
             None,
             f"管理进程启动：{len(valid)} 个有效预览保持不变，"
-            f"{len(expired)} 个已到期待回收，{len(pending)} 个上次未收完；"
+            f"{len(expired)} 个已到期待回收，{len(pending)} 个上次未收完，"
+            f"{len(waiting)} 个加急申请等待端口交接；"
             f"当前预留端口 {len(self.store.claimed_ports())} 个",
         )
         print(
             f"manager {self.identity}: {len(valid)} valid, {len(expired)} expired, "
-            f"{len(pending)} unfinished",
+            f"{len(pending)} unfinished, {len(waiting)} waiting for handoff",
             flush=True,
         )
 
@@ -209,6 +212,35 @@ class Manager:
             self._handle_stopping(row)
         elif row["state"] == "terminating":
             self._handle_terminating(row)
+        elif row["state"] == "waiting":
+            self._handle_waiting(row)
+
+    def _handle_waiting(self, row):
+        """An expedited request waiting for its yielded port.
+
+        The request owns no process and no claim while it waits; the manager
+        only cleans it up if the web process that created it never came back
+        (crash/restart mid-wait).  A live request is serviced by the handoff
+        inside ``_finalize`` once the yielding preview is fully reclaimed.
+        """
+        since = row["waiting_since"] or row["created_at"]
+        if now() - since <= config.EXPEDITE_REQUEST_TTL_SECONDS:
+            return
+        with self.store.write() as c:
+            fresh = c.execute(
+                "SELECT * FROM previews WHERE id = ?", (row["id"],)).fetchone()
+            if fresh is None or fresh["state"] != "waiting":
+                return
+            c.execute(
+                "UPDATE previews SET state = 'exited', reason = 'expedite-timeout', "
+                "detail = 'urgent request was never serviced; cleaned up by manager', "
+                "reclaimed_at = ?, updated_at = ? WHERE id = ?",
+                (now(), now(), row["id"]))
+            self._event(
+                "yield-failed", row["id"],
+                f"加急申请 #{row['id']} 等待端口 {row['granted_port']} "
+                f"超过 {config.EXPEDITE_REQUEST_TTL_SECONDS}s 未被处理，"
+                f"管理进程结束该申请", c)
 
     def _handle_starting(self, row):
         # 'starting': web is between spawn and readiness.
@@ -420,6 +452,11 @@ class Manager:
                     f"保留新占用者，端口不再分配", c)
                 print(f"manager: port {row['port']} taken by {owner}; preview "
                       f"{row['id']} exited, claim kept", flush=True)
+                self._fail_expedited_handoff(
+                    c, row,
+                    f"让位端口 {row['port']} 被外部进程占用"
+                    f"{('（pid ' + str(owner) + '）') if owner is not None else ''}，"
+                    f"已保留占用者，结束加急申请")
                 return
             if not procs.port_free(row["port"]) or \
                     confirmations + 1 < config.PORT_CONFIRM_CHECKS:
@@ -430,6 +467,48 @@ class Manager:
                      "instance gone; confirming the port is free",
                      now() + config.PORT_CONFIRM_DELAY_SECONDS, now(), row["id"]),
                 )
+                return
+            # The old instance is proven gone and the port proven free.  If
+            # this preview yielded to an expedited request, the same claim row
+            # is moved onto that request *inside this transaction*: the port
+            # never becomes unclaimed, so ordinary allocations cannot grab it
+            # while the request picks it up.  The web process then starts the
+            # new instance on exactly this port.
+            urgent_id = row["yielded_for"]
+            urgent = None
+            if urgent_id is not None:
+                urgent = c.execute(
+                    "SELECT * FROM previews WHERE id = ? AND state = 'waiting'",
+                    (urgent_id,)).fetchone()
+            if urgent is not None:
+                c.execute(
+                    "UPDATE port_claims SET preview_id = ? WHERE port = ? "
+                    "AND preview_id = ?",
+                    (urgent_id, row["port"], row["id"]))
+                c.execute(
+                    "UPDATE previews SET state = 'starting', reason = '', "
+                    "detail = ?, granted_port = ?, updated_at = ? "
+                    "WHERE id = ? AND state = 'waiting'",
+                    (f"port {row['port']} handed over by yielding preview "
+                     f"#{row['id']}", row["port"], now(), urgent_id))
+                c.execute(
+                    "UPDATE previews SET state = 'exited', reason = ?, detail = ?, "
+                    "reclaimed_at = ?, reap_owner = NULL, reap_lease_until = NULL, "
+                    "confirm_count = 0, updated_at = ? WHERE id = ?",
+                    (row["reason"] or "reclaimed",
+                     f"yielded port {row['port']} to expedited request #{urgent_id}; "
+                     f"instance exited and port confirmed free",
+                     now(), now(), row["id"]),
+                )
+                self._event(
+                    "yielded", row["id"],
+                    f"预览 #{row['id']} 已确认退出、端口 {row['port']} 确认空闲，"
+                    f"端口预留已移交给加急申请 #{urgent_id}（等待期间不分配给其他申请）", c)
+                self._event(
+                    "yield-granted", urgent_id,
+                    f"加急申请 #{urgent_id} 获得端口 {row['port']}，开始启动", c)
+                print(f"manager: preview {row['id']} yielded port {row['port']} "
+                      f"to expedited request {urgent_id}", flush=True)
                 return
             c.execute(
                 "UPDATE previews SET state = 'exited', reason = ?, detail = ?, "
@@ -448,6 +527,20 @@ class Manager:
                 f"预览 #{row['id']} 已回收，端口 {row['port']} 确认空闲，可再次分配", c)
             print(f"manager: reclaimed preview {row['id']} port {row['port']} "
                   f"({row['reason']})", flush=True)
+
+    def _fail_expedited_handoff(self, c, victim_row, message):
+        """The yielded port stayed occupied: keep the occupant and end the
+        waiting expedited request with a reason visible on the page/API."""
+        urgent_id = victim_row["yielded_for"]
+        if urgent_id is None:
+            return
+        cur = c.execute(
+            "UPDATE previews SET state = 'exited', reason = 'expedite-handoff-failed', "
+            "detail = ?, reclaimed_at = ?, updated_at = ? "
+            "WHERE id = ? AND state = 'waiting'",
+            (message, now(), now(), urgent_id))
+        if cur.rowcount:
+            self._event("yield-failed", urgent_id, message, c)
 
 
 def main() -> int:
